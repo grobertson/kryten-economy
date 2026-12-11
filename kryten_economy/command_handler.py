@@ -389,146 +389,48 @@ class CommandHandler:
         cfg = self._app.config.spending
         db = self._app.db
 
-        # --- Idempotency check ---
-        existing = await db.get_queue_spend_request(request_id)
-        if existing is not None:
-            # Already processed — return stored outcome without re-debiting
-            return {
-                "success": True,
-                "cost_z": existing["cost_z"],
-                "tier": existing["tier"],
-                "request_id": request_id,
-                "idempotent_replay": True,
-            }
+        expected = request.get("expected_cost_z")
+        if expected is not None and (type(expected) is not int or expected < 0):
+            raise ValueError("expected_cost_z must be a nonnegative integer")
 
-        # --- Pricing ---
-        tier_label, base_cost, inflated_cost = engine.get_effective_price_tier(
-            duration_sec
-        )
-        account = await db.get_account(username, channel)
-        rank_index = engine.get_rank_tier_index(account) if account else 0
-        final_cost, _ = engine.apply_discount(inflated_cost, rank_index)
+        def policy(account: dict[str, Any]) -> tuple[int, int]:
+            _, _, inflated = engine.get_effective_price_tier(duration_sec)
+            cost, _ = engine.apply_discount(
+                inflated, engine.get_rank_tier_index(account)
+            )
+            return cost, cfg.max_queues_per_day + _rank_queue_bonus(account)
 
-        # --- Eligibility (same order as preview) ---
-        # Event/blackout locking is owned by kryten-webqueue, not economy.
-        now_utc = datetime.now(timezone.utc)
-
-        today = self._utc_today()
-        activity = await db.get_or_create_daily_activity(username, channel, today)
-        queues_used = activity.get("queues_used", 0)
-        max_queues = cfg.max_queues_per_day + _rank_queue_bonus(account)
-        if queues_used >= max_queues:
-            return {
-                "success": False,
-                "cost_z": final_cost,
-                "error_code": "daily_limit_reached",
-            }
-
-        last_queue_time = await db.get_last_queue_time(username, channel)
-        if last_queue_time is not None:
-            elapsed = (now_utc - last_queue_time).total_seconds()
-            cooldown_total = cfg.queue_cooldown_minutes * 60
-            if elapsed < cooldown_total:
-                return {
-                    "success": False,
-                    "cost_z": final_cost,
-                    "error_code": "cooldown_active",
-                }
-
-        outcome = await engine.validate_spend(username, channel, final_cost, "queue")
-        if outcome is not None:
-            return {
-                "success": False,
-                "cost_z": final_cost,
-                "error_code": "insufficient_balance",
-            }
-
-        # --- Debit ---
-        new_balance = await db.debit(
-            username,
-            channel,
-            final_cost,
-            tx_type="spend",
-            reason=f"Queue spend ({tier_label})",
-            trigger_id=f"spend.queue.{request_id}",
-        )
-        if new_balance is None:
-            return {
-                "success": False,
-                "cost_z": final_cost,
-                "error_code": "insufficient_balance",
-            }
-
-        # --- Record idempotency + daily counter ---
-        await db.insert_queue_spend_request(
-            request_id=request_id,
+        return await db.atomic_queue_spend(
             username=username,
             channel=channel,
-            cost_z=final_cost,
+            request_id=request_id,
             tier=tier,
+            duration_sec=duration_sec,
+            expected_cost_z=expected,
+            policy=policy,
+            cooldown_seconds=cfg.queue_cooldown_minutes * 60,
         )
-        await db.increment_daily_queues_used(username, channel, today)
-
-        return {
-            "success": True,
-            "cost_z": final_cost,
-            "tier": tier,
-            "tier_label": tier_label,
-            "new_balance": new_balance,
-            "request_id": request_id,
-        }
 
     async def _handle_spending_queue_refund(
         self, request: dict[str, Any]
     ) -> dict[str, Any]:
-        """Compensating credit. Idempotent via request_id."""
-        username = self._username(request)
-        channel = self._channel(request)
+        """Atomically refund the original actor's queue spend once."""
         request_id = str(request.get("request_id", "")).strip()
-        reason = str(request.get("reason", "refund"))
         if not request_id:
             raise ValueError("request_id is required")
-
-        db = self._app.db
-
-        # Look up the original spend
-        existing = await db.get_queue_spend_request(request_id)
-        if existing is None:
-            return {"success": False, "error": "unknown_request_id"}
-
-        # Idempotency: already refunded
-        if existing.get("refunded"):
-            return {
-                "success": True,
-                "refunded": existing["cost_z"],
-                "request_id": request_id,
-                "idempotent_replay": True,
-            }
-
-        # Credit the user back
-        cost = existing["cost_z"]
-        new_balance = await db.credit(
-            username,
-            channel,
-            cost,
-            tx_type="refund",
-            reason=f"Queue refund: {reason}",
-            trigger_id=f"refund.queue.{request_id}",
+        return await self._app.db.atomic_queue_refund(
+            self._username(request), self._channel(request), request_id
         )
 
-        # Mark as refunded (this clears the cooldown via get_last_queue_time JOIN)
-        await db.mark_queue_spend_refunded(request_id)
-
-        # Restore daily queue counter
-        today = self._utc_today()
-        await db.decrement_daily_queues_used(username, channel, today)
-
-        return {
-            "success": True,
-            "refunded": cost,
-            "new_balance": new_balance,
-            "request_id": request_id,
-        }
+    async def _handle_spending_queue_status(
+        self, request: dict[str, Any]
+    ) -> dict[str, Any]:
+        request_id = str(request.get("request_id", "")).strip()
+        if not request_id:
+            raise ValueError("request_id is required")
+        return await self._app.db.atomic_queue_status(
+            self._username(request), self._channel(request), request_id
+        )
 
     async def _handle_stats_float(self, request: dict[str, Any]) -> dict[str, Any]:
         channel = self._channel(request)
@@ -1568,4 +1470,5 @@ class CommandHandler:
         "spending.queue_preview": _handle_spending_queue_preview,
         "spending.queue": _handle_spending_queue,
         "spending.queue_refund": _handle_spending_queue_refund,
+        "spending.queue_status": _handle_spending_queue_status,
     }

@@ -31,8 +31,15 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Sequence
+from .queue_transactions import (
+    QueuePolicy,
+    PgQueueConnection,
+    spend,
+    refund,
+    payment_status,
+)
 
 import asyncpg
 
@@ -1307,7 +1314,7 @@ class EconomyDatabasePg:
         winner_color: str,
         total_pool: int,
         participants: int,
-        bets: Sequence[tuple[str, str, str, int, int, str]],
+        bets: Sequence[tuple[str, str, int, int, str]],
     ) -> None:
         """Persist a race result and all of its bets atomically.
 
@@ -2804,4 +2811,65 @@ class EconomyDatabasePg:
                 username,
                 channel,
                 rank_name,
+            )
+
+    async def atomic_queue_spend(
+        self,
+        username: str,
+        channel: str,
+        request_id: str,
+        tier: str,
+        duration_sec: int,
+        expected_cost_z: int | None,
+        policy: QueuePolicy,
+        cooldown_seconds: int,
+    ) -> dict[str, Any]:
+        """Lock the retry key and account for the complete queue mutation."""
+        async with self._pool.acquire() as con, con.transaction():
+            await con.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", request_id
+            )
+            return await spend(
+                PgQueueConnection(con),
+                username=username,
+                channel=channel,
+                request_id=request_id,
+                tier=tier,
+                duration_sec=duration_sec,
+                expected_cost_z=expected_cost_z,
+                policy=policy,
+                cooldown_seconds=cooldown_seconds,
+                now=datetime.now(timezone.utc),
+                pg=True,
+            )
+
+    async def atomic_queue_refund(
+        self, username: str, channel: str, request_id: str
+    ) -> dict[str, Any]:
+        """Lock the retry key and account for the complete queue mutation."""
+        async with self._pool.acquire() as con, con.transaction():
+            await con.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", request_id
+            )
+            return await refund(
+                PgQueueConnection(con),
+                username=username,
+                channel=channel,
+                request_id=request_id,
+                pg=True,
+            )
+
+    async def atomic_queue_status(
+        self, username: str, channel: str, request_id: str
+    ) -> dict[str, Any]:
+        """Lock the retry key and account for the complete queue mutation."""
+        async with self._pool.acquire() as con, con.transaction():
+            await con.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", request_id
+            )
+            return await payment_status(
+                PgQueueConnection(con),
+                username=username,
+                channel=channel,
+                request_id=request_id,
             )

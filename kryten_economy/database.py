@@ -14,6 +14,13 @@ import math
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Sequence
+from .db.queue_transactions import (
+    QueuePolicy,
+    SqliteQueueConnection,
+    spend,
+    refund,
+    payment_status,
+)
 
 
 class EconomyDatabase:
@@ -4091,3 +4098,91 @@ class EconomyDatabase:
                 conn.close()
 
         return await loop.run_in_executor(None, _sync)
+
+    async def atomic_queue_spend(
+        self,
+        username: str,
+        channel: str,
+        request_id: str,
+        tier: str,
+        duration_sec: int,
+        expected_cost_z: int | None,
+        policy: QueuePolicy,
+        cooldown_seconds: int,
+    ) -> dict[str, Any]:
+        """Execute the complete queue mutation in one SQLite transaction."""
+
+        def run() -> dict[str, Any]:
+            con = self._get_connection()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                result = asyncio.run(
+                    spend(
+                        SqliteQueueConnection(con),
+                        username=username,
+                        channel=channel,
+                        request_id=request_id,
+                        tier=tier,
+                        duration_sec=duration_sec,
+                        expected_cost_z=expected_cost_z,
+                        policy=policy,
+                        cooldown_seconds=cooldown_seconds,
+                        now=datetime.now(timezone.utc),
+                        pg=False,
+                    )
+                )
+                con.commit()
+                return result
+            finally:
+                con.close()
+
+        return await asyncio.get_running_loop().run_in_executor(None, run)
+
+    async def atomic_queue_refund(
+        self, username: str, channel: str, request_id: str
+    ) -> dict[str, Any]:
+        """Execute the complete queue mutation in one SQLite transaction."""
+
+        def run() -> dict[str, Any]:
+            con = self._get_connection()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                result = asyncio.run(
+                    refund(
+                        SqliteQueueConnection(con),
+                        username=username,
+                        channel=channel,
+                        request_id=request_id,
+                        pg=False,
+                    )
+                )
+                con.commit()
+                return result
+            finally:
+                con.close()
+
+        return await asyncio.get_running_loop().run_in_executor(None, run)
+
+    async def atomic_queue_status(
+        self, username: str, channel: str, request_id: str
+    ) -> dict[str, Any]:
+        """Execute the complete queue mutation in one SQLite transaction."""
+
+        def run() -> dict[str, Any]:
+            con = self._get_connection()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                result = asyncio.run(
+                    payment_status(
+                        SqliteQueueConnection(con),
+                        username=username,
+                        channel=channel,
+                        request_id=request_id,
+                    )
+                )
+                con.commit()
+                return result
+            finally:
+                con.close()
+
+        return await asyncio.get_running_loop().run_in_executor(None, run)

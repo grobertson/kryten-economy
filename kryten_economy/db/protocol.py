@@ -27,6 +27,7 @@ constraints that make them necessary.
 from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
+from .queue_transactions import QueuePolicy
 
 # NOTE: the method list below mirrors ``kryten_economy/database.py``. When a
 # method is added there, add it here in the same position so the two stay
@@ -165,3 +166,23 @@ class EconomyStore(Protocol):
     async def increment_daily_z_earned(
         self, username: str, channel: str, date: str, amount: int
     ) -> None: ...
+
+    async def atomic_queue_spend(
+        self,
+        username: str,
+        channel: str,
+        request_id: str,
+        tier: str,
+        duration_sec: int,
+        expected_cost_z: int | None,
+        policy: QueuePolicy,
+        cooldown_seconds: int,
+    ) -> dict[str, Any]: ...
+
+    async def atomic_queue_refund(
+        self, username: str, channel: str, request_id: str
+    ) -> dict[str, Any]: ...
+
+    async def atomic_queue_status(
+        self, username: str, channel: str, request_id: str
+    ) -> dict[str, Any]: ...

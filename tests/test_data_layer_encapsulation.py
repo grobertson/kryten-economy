@@ -224,7 +224,13 @@ def test_raw_sqlite_access_is_confined_to_database_module() -> None:
             continue
         # The asyncpg store is the sanctioned PostgreSQL engine: it must call
         # .execute() to talk to PostgreSQL at all.
-        if path.parent.name == "db" and path.name in {"database_pg.py", "protocol.py"}:
+        # queue_transactions is the shared owner-store transaction implementation;
+        # its adapters also run only inside the SQLite/PG store transactions.
+        if path.parent.name == "db" and path.name in {
+            "database_pg.py",
+            "protocol.py",
+            "queue_transactions.py",
+        }:
             continue
         source = path.read_text(encoding="utf-8")
         offenders: set[str] = set()
